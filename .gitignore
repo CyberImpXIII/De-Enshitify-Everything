@@ -8,3 +8,8 @@ ca/out/
 .env
 infra/.env
 fleet/*.secret.yaml
+
+# Contacts: raw exports, databases, OAuth tokens
+contacts/data/
+contacts/*.db
+contacts/*.sqlite*

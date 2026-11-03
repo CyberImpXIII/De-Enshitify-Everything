@@ -5,8 +5,14 @@ A self-hosted network layer for your own devices that:
 1. **Routes your traffic through a server you control** (WireGuard VPN + your own DNS).
 2. **Intercepts a hand-picked list of websites** (TLS terminated with a private CA you install on your devices) and serves them back with **sideloaded code** — injected JS/CSS, stripped elements, rewritten API responses — that removes the ads, dark patterns, engagement traps and "features" that make them bad.
 3. **Gives every device the same view of your services** (NAS/Samba, media server, home automation…) with stable names, trusted certificates and auto-connect, whether you are on the couch or on a train.
+4. **Builds one unified, searchable contact list** out of every platform's friends/followers/contacts (phone, Google, Facebook, Instagram, LinkedIn, X, Discord, Mastodon, email…), de-duplicated into real people, and syncs it back to every device's native Contacts app.
 
-The guiding idea: *the VPN and DNS are plumbing; the product is a central, versioned catalogue of "mods" and "services" that is applied uniformly to every device you own, without per-device browser extensions.*
+The guiding idea: *the VPN and DNS are plumbing; the product is a central, versioned catalogue of "mods", "services" and "people" that is applied uniformly to every device you own, without per-device browser extensions.*
+
+The work is organised as two tracks that start independently and converge:
+
+- **Track A — Unified contacts (start here).** Small, self-contained, immediately useful. Begins with official data exports and APIs, needs no server beyond a laptop, and later gains a second input: the proxy from Track B passively harvesting friends-list API responses as you browse.
+- **Track B — Network layer.** VPN, DNS steering, intercepting proxy, mods, services. Delivers the contact list to devices (CardDAV over the VPN) and feeds it (harvester mods).
 
 ---
 
@@ -14,6 +20,7 @@ The guiding idea: *the VPN and DNS are plumbing; the product is a central, versi
 
 **In scope**
 - Your own devices, your own traffic, your own server. Everything here is a consent-based MITM of yourself.
+- Your own social graph: the people *you* are connected to, pulled from exports, official APIs, and pages you yourself load. Data about them is stored locally only.
 - Browsers on every platform (desktop Chrome/Firefox/Safari/Edge, iOS Safari, Android Chrome/Firefox) and anything else that trusts a user-installed root CA.
 - LAN services reachable and auto-mounted from anywhere via the VPN.
 
@@ -21,6 +28,7 @@ The guiding idea: *the VPN and DNS are plumbing; the product is a central, versi
 - **Native mobile apps with certificate pinning** (YouTube, Instagram, TikTok, banking apps). Android 7+ apps also ignore user-installed CAs unless the app opts in. Strategy: use the web/PWA version of those services through the proxy, or redirect to a self-hosted frontend (see §9). Patching APKs (ReVanced-style) is a separate project.
 - Rewriting content that is end-to-end encrypted inside the app layer, or served over protocols we don't terminate (we block QUIC so browsers fall back to TCP; see §4.4).
 - Anything you don't put on the allow-list. **Interception is opt-in per hostname, never "everything".** This keeps banking, health, work SSO etc. untouched and avoids breaking pinned apps.
+- Crawling strangers, bulk-scraping other people's friend lists, or automated bot sessions that log in and page through a platform. Most platforms' terms forbid automated collection; the contact track therefore prefers (1) the platform's own export, (2) its official API, (3) passive capture of responses your browser already requested, in that order, and never (4) a headless bot. Expect some sources to be export-only.
 
 **Why not just uBlock Origin + a userscript manager?** On desktop that already gets you ~80 %. The reasons to build this anyway:
 - iOS Safari, smart TVs, consoles and locked-down browsers can't run those extensions.
@@ -55,6 +63,9 @@ The guiding idea: *the VPN and DNS are plumbing; the product is a central, versi
 │                     ├► [Service layer] step-ca/Caddy certs for LAN services, onboarding page, │
 │                     │    service catalogue, DNS-SD records, bypass toggle                     │
 │                     │                                                                         │
+│                     ├► [Contacts] SQLite+FTS5 people store ◄── harvest events from mods       │
+│                     │    importers (exports/APIs) · entity resolution · web UI · CardDAV out  │
+│                     │                                                                         │
 │                     └► everything else: plain kernel forwarding/NAT, never touches Python     │
 └──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -66,6 +77,7 @@ Three independent layers, each useful on its own:
 | **Transport** (WireGuard) | Get off-LAN devices onto the server's network and force their DNS | No. On the LAN, DHCP pointing at the DNS server is enough. |
 | **Steering** (DNS) | Block junk, name LAN services, send *only* chosen hostnames to the proxy | No. Works for devices that can't install a CA (ad-blocking + LAN names only). |
 | **Interception** (proxy + mods) | Terminate TLS for steered hosts and serve modified responses | Needs steering + the CA installed on the device. |
+| **Contacts** (importers + store + CardDAV) | Unify every platform's people into one searchable list and sync it to devices | No. Runs from exports/APIs on a laptop. The proxy adds passive harvesting; the VPN adds CardDAV sync from anywhere. |
 
 ### Key design decision: DNS steering, not transparent redirection
 
@@ -92,6 +104,10 @@ Consequences we must handle: return the proxy IP for both A and AAAA (or suppres
 | Orchestration | **Docker Compose** (host-network for wg + DNS) | One `docker compose up` on any box | NixOS module set (nice later: whole server is one declarative file) |
 | Tests | **Playwright** headed at the proxy with the CA trusted | Prove each mod still works after the site changes | — |
 | Fleet config | **YAML in this repo + Python generators** | One source of truth → wg configs, QR codes, `.mobileconfig`, mount units, PowerShell scripts | Ansible later |
+| Contacts store | **SQLite + FTS5** (one file) | Zero ops, full-text search built in, trivially backed up/encrypted, works on a laptop before any server exists | Postgres if it ever outgrows a laptop (it won't) |
+| Contacts matching | **Python**: `phonenumbers` (E.164), `email-normalize`, `rapidfuzz`/`jellyfish` for names, `unidecode` | Deterministic keys first, fuzzy second, human review third | Splink/dedupe.io if the graph gets huge |
+| Contacts delivery | **Radicale** (CardDAV) behind Caddy, fed with generated vCard 4.0 files | Every OS has a native CardDAV client; iOS/macOS/Android/Thunderbird/Outlook all sync it; zero client software | Baïkal; Nextcloud Contacts (heavier) |
+| Contacts UI | **FastAPI + htmx** (search, merge-review queue, person page) | Same language as the proxy addons; tiny | Datasette for read-only exploring on day one |
 
 ### Hosting
 
@@ -142,6 +158,25 @@ Sizing: a Pi 5 (8 GB) does WireGuard at several hundred Mbit/s. mitmproxy will d
 │   ├── services.yaml           ← nas, media, printer…: host, ports, mount info, icon
 │   ├── profiles.yaml           ← which mods each profile enables
 │   └── generate/               ← wg configs + QR, .mobileconfig, systemd mounts, PS1, autofs
+├── contacts/
+│   ├── schema.sql              ← people, identities, contact_points, sources, raw_records, merges
+│   ├── importers/              ← one module per source; each yields RawRecord(source, kind, payload)
+│   │   ├── vcard.py            ← phone/Google Takeout/iCloud/macOS .vcf
+│   │   ├── google_people.py    ← Google People API (OAuth)
+│   │   ├── carddav.py          ← iCloud / any CardDAV account
+│   │   ├── facebook_export.py  ← "Download your information" JSON
+│   │   ├── instagram_export.py ← followers_and_following/*.json
+│   │   ├── linkedin_csv.py     ← Connections.csv
+│   │   ├── twitter_archive.py  ← following.js / follower.js (ids → usernames via passive harvest)
+│   │   ├── mastodon.py, bluesky.py, github.py, steam.py   ← open APIs
+│   │   ├── telegram.py         ← Telethon contacts export
+│   │   ├── mailbox.py          ← From/To/Cc of your own mail (IMAP/Gmail) → names + emails
+│   │   └── harvest_sink.py     ← HTTP endpoint the proxy's harvester mods POST into
+│   ├── resolve/                ← normalisation, blocking keys, scoring, merge/split
+│   ├── export/                 ← vCard 4.0 generator → Radicale collection; CSV; JSON
+│   ├── web/                    ← FastAPI + htmx: search, person page, review queue
+│   ├── cli.py                  ← contacts import|resolve|review|search|export
+│   └── tests/
 ├── services/
 │   ├── Caddyfile               ← TLS front for LAN services
 │   ├── onboarding/             ← http(s)://setup.home.arpa : per-device bundle + instructions
@@ -158,7 +193,63 @@ Sizing: a Pi 5 (8 GB) does WireGuard at several hundred Mbit/s. mitmproxy will d
 
 ## 4. Phase plan
 
-Each phase ends with something you actually use daily.
+Each phase ends with something you actually use daily. Track A (contacts) starts first and runs on a laptop; Track B (network) starts when hardware arrives. They meet at Track B Phase 3 (harvester mods) and Phase 4 (CardDAV delivery).
+
+---
+
+## 4A. Track A — Unified contacts
+
+### Why first
+Small, self-contained, and it forces the one design that everything social will later hang off: a **Person** that can carry many platform identities. Once the model, importers and matcher exist, each new social platform is one importer file (or one harvester mod) away.
+
+### Data model
+Raw data is never thrown away or edited; unification is a separate, reversible layer on top.
+
+```
+raw_records      one row per thing a source said, verbatim (source, kind, external_id, payload JSON, fetched_at)
+sources          where it came from: export file / API account / proxy harvest, with the account it belongs to
+identities       (platform, platform_id?, handle, profile_url, display_name, avatar_url) ← derived from raw_records
+contact_points   (type: email|phone|url|address, value_raw, value_normalised, label, identity_id)
+people           the unified entity: canonical name, nicknames, photo, org/title, birthday, notes, tags
+person_identity  identity ↔ person links, each with {method: exact|fuzzy|manual, confidence, decided_at, decided_by}
+merge_log        every merge/split with before/after, so any decision can be undone
+```
+Search is an FTS5 virtual table over names, handles, emails, phones, orgs, notes and tags; one query box finds "that guy from the climbing gym who's on Instagram".
+
+### Sources and how each is reached
+
+| Source | Mechanism (preferred → fallback) | What you get |
+|---|---|---|
+| Phone / Google / iCloud contacts | Google People API or CardDAV; fallback Takeout/`.vcf` export | names, emails, phones, addresses, birthdays, photos |
+| Facebook | *Download your information* → `friends.json`; later: passive harvest of the friends-list GraphQL responses | names, profile URLs/ids, friend-since |
+| Instagram | data download `followers_and_following/`; later: passive harvest | handles, follow direction, dates |
+| LinkedIn | *Get a copy of your data* → `Connections.csv`; later: passive harvest | name, company, position, email (if they allow), connected-on |
+| X / Twitter | archive `following.js`/`follower.js` (ids only); passive harvest resolves ids → handles/names | handles, display names |
+| Discord | no export; passive harvest of the relationships endpoint when you open the friends tab | usernames, ids |
+| Mastodon / Bluesky / GitHub / Steam | official APIs, token in `.env` | handles, display names, bios, links |
+| Telegram / Signal / WhatsApp | Telegram: Telethon contacts; Signal/WhatsApp: phone-number based, so phone contacts already cover them | phone ↔ name |
+| Your mailbox | IMAP or Gmail API: harvest From/To/Cc of sent/received mail with counts and last-seen | high-quality name ↔ email pairs plus "how often we talk" |
+
+### Entity resolution (how two records become one person)
+1. **Normalise**: emails lower-cased, Gmail dots/plus-tags stripped; phones to E.164 with your default region; names Unicode-folded, honorifics/emoji stripped, nickname table (Bob↔Robert).
+2. **Exact keys auto-merge**: same normalised email, same E.164 phone, same platform id, or an explicit cross-link (a Facebook/Mastodon profile that lists the Instagram handle, a bio URL).
+3. **Fuzzy candidates**: blocking on name tokens, then score on name similarity (Jaro-Winkler), shared employer, shared location, mutual-platform hints, photo hash similarity. Score above a high threshold → auto-merge with `confidence`; in the grey zone → **review queue**; below → nothing.
+4. **Human review UI**: side-by-side cards, one-click merge/not-the-same/skip; "not the same" is remembered so it never asks again.
+5. Everything is undoable via `merge_log`.
+
+### Deliverables in order
+- **A0 (day 1)**: `schema.sql`, `cli.py import vcard <file>`, FTS search from the CLI. Your phone contacts are searchable from a terminal.
+- **A1 (days 2–3)**: Facebook, Instagram, LinkedIn importers from export files; Google People importer; mailbox importer. `contacts resolve` with exact-key merging; `contacts review` TUI for the grey zone.
+- **A2 (week 2)**: web UI (search, person page showing every platform identity with links, review queue). vCard export; Radicale running locally; your phone syncs the unified list over CardDAV on the LAN. Round-trip rule: edits you make on the phone to *your* fields (nickname, notes, tags) are imported back; platform-derived fields are owned by the importers.
+- **A3 (when Track B Phase 3 exists)**: **harvester mods** — a `harvest:` block in a mod manifest tells the proxy which responses on a steered host to tee (asynchronously, never slowing the page) to `harvest_sink.py`. Visiting your friends list once refreshes the data; no bot, no rate limits, no ToS-sensitive automation. Also A3: the mod runtime can *use* the list — e.g. badge people on a feed who are in your real contacts, or hide "people you may know" who aren't.
+- **A4 (with Track B Phase 4)**: Radicale behind Caddy at `contacts.home.arpa`, reachable over the VPN; every device subscribes once via the onboarding page.
+
+### Privacy rules for Track A
+This is personal data about *other* people. It stays on your hardware: no cloud sync, encrypted backups only, importers hold OAuth tokens in `.env` (gitignored), raw export dumps live in an untracked `contacts/data/` directory, and the CardDAV endpoint is reachable only over the LAN/VPN with a per-device password.
+
+---
+
+## 4B. Track B — Network layer
 
 ### Phase 0 — Decisions & procurement (½ day)
 - [ ] Pick hosting (home box recommended) and hardware.
@@ -213,6 +304,9 @@ transforms:                 # declarative JSON edits; complex cases go in transf
 headers:
   strip_response: [content-security-policy-report-only, report-to]
   csp: relax-for-injection  # or: nonce, or: drop
+harvest:                    # Track A hook: tee matching responses to the contacts sink
+  - match: {host: gql.reddit.com, path: "^/$", body_contains: "FollowedUsers"}
+    kind: reddit.following  # the sink picks the parser by kind
 default_enabled: true
 ```
 
@@ -226,6 +320,7 @@ default_enabled: true
 - Per-device **bypass switch**: `https://bypass.home.arpa` toggles a flag that makes the proxy pass the site through untouched for N minutes (for "the mod broke something, let me just use the site").
 - Steering generator: `dns/steering.yaml` is derived from enabled mods' `hosts`, pushed into AdGuard via its API; `healthcheck.sh` removes rewrites when the proxy is unhealthy (fail-open).
 - Observability: structured log per request (host, path, mod applied, bytes, ms) — **never bodies, never cookies**.
+- **Harvest hook** (Track A): for responses matching a mod's `harvest:` rules, copy the decoded body to a background queue that POSTs it to the contacts sink; the page is never delayed and failures are silent. Only the matched responses are copied, nothing else.
 - **Tests**: a Playwright suite per mod that loads the site through the proxy (browser launched with `--host-resolver-rules` pointing steered hosts at the proxy and the CA trusted) and asserts, e.g., "no element matching `[data-promoted]` is visible". Run nightly; sites change, mods rot.
 
 **First mods to port** (pick from your actual pain list; suggestions by payoff/effort): YouTube web (hide Shorts/shelves/end-screen, no autoplay), Reddit (promoted posts, "open in app" nags, infinite scroll → paged), X/Twitter web (For You → Following, hide "who to follow"), news sites (paywall overlays/consent walls/autoplay video), Amazon (sponsored results, "buy again" rows), LinkedIn (feed noise), recipe sites (jump to recipe).
@@ -244,6 +339,7 @@ Deliverable: open Finder/Explorer/Files on any device anywhere and the NAS is ju
 - [ ] WireGuard **on-demand rules**: iOS/macOS "connect except on SSID *HomeWifi*"; Android always-on + block without VPN; Linux/Windows service at boot.
 - [ ] **Onboarding page** `https://setup.home.arpa`: pick your device → download bundle (root cert, WG config + QR, mount script, step-by-step for that OS). Served from the LAN/VPN only.
 - [ ] Dashboard at `https://home.home.arpa` (Homepage/Homer) listing services, mod toggles, proxy health, AdGuard stats.
+- [ ] `contacts.home.arpa`: Radicale (CardDAV) behind Caddy serving the unified address book; the onboarding bundle includes the account (iOS/macOS via `.mobileconfig` CardDAV payload, Android via DAVx⁵, desktop mail clients natively).
 
 ### Phase 5 — Hardening & operations (2–3 days, then ongoing)
 - [ ] Backups: AdGuard config, `fleet/`, `mods/` (git), CA intermediates (encrypted, off-box), WG keys. Test a restore onto fresh hardware.
@@ -271,6 +367,10 @@ Deliverable: open Finder/Explorer/Files on any device anywhere and the NAS is ju
 | **Logging in through the proxy** | Steer the content host (`www.youtube.com`), **not** the auth host (`accounts.google.com`). Auth stays end-to-end to the real provider. |
 | **Bot checks / CAPTCHAs** | Home exit IP (not a VPS); don't alter `User-Agent` or TLS fingerprint more than necessary; pass through challenge hosts. |
 | **Shared household devices** | Only CA-enrolled devices are intercepted; profiles per device; a visible indicator (small badge injected by the shared runtime, toggleable) so it's never a surprise that a page was modified. |
+| **Platforms forbid automated collection** | Exports and official APIs first; passive harvest only of responses your own browser requested; no headless login bots. Harvesting is per-mod and reviewable in git. |
+| **Same person, five spellings, zero shared keys** | Never auto-merge on name alone; fuzzy matches go to the review queue; "not the same" decisions are remembered; every merge is undoable. |
+| **Exports change format** | Importers are versioned per export format with a fixture file per version in `contacts/tests/`; a failing fixture is the signal to update. |
+| **Two-way sync conflicts with the phone** | Field ownership: importers own platform-derived fields, you own nickname/notes/tags/groups; vCard export marks the source per field (`X-SOURCE`) so nothing silently overwrites. |
 
 ---
 
@@ -282,6 +382,7 @@ Deliverable: open Finder/Explorer/Files on any device anywhere and the NAS is ju
 - Explicit allow-list of intercepted hosts, checked into git, reviewed like code. Default deny.
 - Each device is a WireGuard peer with its own key; revoking a lost phone is deleting one peer and (if it had the CA) accepting that the CA is user-installed only — it doesn't let the phone's holder MITM *other* devices, since they'd also need to be on-path.
 - This is your traffic on your devices: fine. Do not point friends' devices at it without explaining exactly what it does.
+- The contacts database is the most sensitive file in the project: it is a map of your social graph and other people's details. SQLite file on an encrypted volume, backups encrypted (age/gpg), CardDAV and web UI bound to LAN/VPN only with per-device credentials, OAuth tokens in `.env`, raw dumps untracked. Treat a request to delete someone's data as a one-command operation (`contacts forget <person>`), including from `raw_records`.
 
 ---
 
@@ -289,23 +390,34 @@ Deliverable: open Finder/Explorer/Files on any device anywhere and the NAS is ju
 
 | Milestone | What you can do afterwards | Effort |
 |---|---|---|
+| A0–A1 Contacts core | Phone + Facebook + Instagram + LinkedIn + mail unified and searchable from a CLI | 2–3 days |
+| A2 Contacts delivered | Web UI with review queue; phone syncs the unified list over CardDAV on the LAN | ~1 week |
 | M1 Plumbing | VPN from anywhere, ad-free DNS, LAN names | 1–2 days |
 | M2 First intercept | One site visibly modified on every device | 1–2 days |
 | M3 Mod framework + 3 mods | Daily-use sites de-enshittified, per-device profiles, tests | 1–2 weeks |
-| M4 Services | NAS/media auto-connect everywhere, onboarding page | 3–5 days |
+| A3 Harvesters | Visiting a friends page refreshes the contact list; feeds badge real friends | 2–3 days (after M3) |
+| M4 Services + A4 | NAS/media auto-connect everywhere, onboarding page, CardDAV from anywhere | 3–5 days |
 | M5 Hardened | Backups, monitoring, rotation, docs | 2–3 days |
 | Ongoing | New mods, fixing rot, community lists import | hours/month |
 
 ---
 
-## 8. Open questions for you (answer before Phase 1)
+## 8. Open questions for you
 
-1. **Hosting**: home box (which hardware?) or VPS? Do you have a port-forwardable home connection (no CGNAT)?
-2. **First five sites** you want fixed, and roughly what "bad" means for each (ads, feed algorithm, autoplay, nags, paywall overlays, infinite scroll…). This decides whether mods are mostly CSS, JS, or API JSON transforms.
-3. **Device list** and platforms. iOS presence decides how much we lean on server-side vs. the (impossible) extension route.
-4. **Who else** is on the network, and should their devices get DNS-only (ad-block + names) or full interception?
-5. **Internal domain**: `home.arpa` or a subzone of a domain you own?
-6. **Full tunnel or split tunnel** by default when away from home?
+**Track A (answer before A0)**
+1. **Which platforms first?** Rank them. Each one's export should be requested now, because Facebook/Instagram/LinkedIn/X take hours to days to produce the archive.
+2. **Where are your phone contacts canonical today** — Google, iCloud, or a mix? That decides the first importer and the eventual two-way sync target.
+3. **Mailbox as a source**: yes/no, and which accounts? It is the richest name↔email source but also the most sensitive.
+4. **Delivery**: happy with CardDAV into the native Contacts app, or do you also want a standalone app/PWA with the platform links and notes (CardDAV can't carry rich per-platform data well; vCard `X-` fields and URL entries are the compromise)?
+
+**Track B (answer before Phase 1)**
+
+5. **Hosting**: home box (which hardware?) or VPS? Do you have a port-forwardable home connection (no CGNAT)?
+6. **First five sites** you want fixed, and roughly what "bad" means for each (ads, feed algorithm, autoplay, nags, paywall overlays, infinite scroll…). This decides whether mods are mostly CSS, JS, or API JSON transforms.
+7. **Device list** and platforms. iOS presence decides how much we lean on server-side vs. the (impossible) extension route.
+8. **Who else** is on the network, and should their devices get DNS-only (ad-block + names) or full interception?
+9. **Internal domain**: `home.arpa` or a subzone of a domain you own?
+10. **Full tunnel or split tunnel** by default when away from home?
 
 ---
 
@@ -318,3 +430,4 @@ Deliverable: open Finder/Explorer/Files on any device anywhere and the NAS is ju
 - **Declarative server** via NixOS so the whole thing is one reproducible config.
 - **Smart-TV support**: DNS-only ad blocking plus DNS-level redirect of ad hosts; interception where the TV browser allows CA import.
 - **Metrics for yourself**: "time saved", "ads not shown", "Shorts not autoplayed" on the dashboard — the de-enshittification scoreboard.
+- **Contacts as a platform**: birthdays/anniversaries aggregated into one calendar (CalDAV from the same Radicale); "haven't talked in 6 months" nudges from mailbox/messaging recency; a feed mod that surfaces posts *only* from people in your real contacts and hides everything algorithmic.
