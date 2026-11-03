@@ -1,0 +1,10 @@
+# Private keys and secrets never go in git
+ca/*.key
+ca/*.pem
+ca/*.crt
+ca/out/
+*.key
+*.p12
+.env
+infra/.env
+fleet/*.secret.yaml
